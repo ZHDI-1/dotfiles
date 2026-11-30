@@ -1,0 +1,38 @@
+#!/bin/sh
+# Rebuild ~/.local/bin/agy-gruvbox whenever agy-gruvbox.c changes.
+# agy-gruvbox.c sha256: {{ include "dot_local/src/agy-gruvbox.c" | sha256sum }}
+set -eu
+
+src="$HOME/.local/src/agy-gruvbox.c"
+bin_dir="$HOME/.local/bin"
+dst="$bin_dir/agy-gruvbox"
+
+if [ ! -f "$src" ]; then
+    echo "agy-gruvbox build: missing $src" >&2
+    exit 1
+fi
+
+CC_BIN=""
+for cand in cc clang gcc; do
+    if command -v "$cand" >/dev/null 2>&1; then
+        CC_BIN="$cand"
+        break
+    fi
+done
+
+if [ -z "$CC_BIN" ]; then
+    echo "agy-gruvbox build: no C compiler found (tried cc, clang, gcc)" >&2
+    exit 1
+fi
+
+mkdir -p "$bin_dir"
+tmp="$bin_dir/.agy-gruvbox.tmp.$$"
+trap 'rm -f "$tmp"' EXIT INT TERM
+
+if ! "$CC_BIN" -O3 -Wall -Wextra -std=c99 "$src" -o "$tmp" 2>/dev/null; then
+    "$CC_BIN" -O3 -Wall -Wextra -std=c99 "$src" -lutil -o "$tmp"
+fi
+
+chmod 0755 "$tmp"
+mv -f "$tmp" "$dst"
+trap - EXIT INT TERM

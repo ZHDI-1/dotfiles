@@ -376,6 +376,171 @@ def editor_command(plan, dry_run):
     return command
 
 
+SCHED_UNITY_RE = re.compile(r"^build_[A-Za-z0-9_]+\.c$")
+INCLUDE_C_RE = re.compile(r'^\s*#\s*include\s+"([^"]+\.c)"')
+
+
+def _rewrite_unity_tokens(tokens, parent_rel, child_rel, parent_abs, child_abs,
+                          parent_obj, child_obj, parent_dep, child_dep, preamble):
+    rewritten = []
+    inserted = False
+    extra = ["-Ikernel/sched", "-include", str(preamble)]
+    for token in tokens:
+        if token == parent_rel:
+            rewritten.extend(extra)
+            rewritten.append(child_rel)
+            inserted = True
+        elif token == parent_abs:
+            rewritten.extend(extra)
+            rewritten.append(child_abs)
+            inserted = True
+        elif token == parent_obj:
+            rewritten.append(child_obj)
+        elif parent_dep in token:
+            rewritten.append(token.replace(parent_dep, child_dep))
+        else:
+            rewritten.append(token)
+    if not inserted:
+        rewritten.extend(extra)
+    return rewritten
+
+
+def expand_sched_unity_builds(plan):
+    """Expand kernel/sched/build_*.c unity builds into individual .c entries.
+
+    Linux 5.14+ builds most of kernel/sched/*.c via #include "*.c" inside
+    build_policy.c and build_utility.c. Those included .c files have no
+    #include headers of their own and no .o.cmd entries. Extract each unity
+    file's header preamble into WORKSPACE/preambles/ and replace the build_*.c
+    entries with individual entries using -include <preamble.h>.
+    """
+    merged = Path(plan["merged"])
+    sched_dir = merged / "kernel/sched"
+    db_path = merged / "compile_commands.json"
+    if not sched_dir.is_dir() or not db_path.is_file():
+        return
+
+    with db_path.open(encoding="utf-8") as handle:
+        entries = json.load(handle)
+    if not isinstance(entries, list):
+        return
+
+    existing_files = {
+        os.path.normpath(os.path.join(e.get("directory", ""), e["file"]))
+        for e in entries
+        if isinstance(e, dict) and isinstance(e.get("file"), str)
+    }
+
+    preambles_dir = Path(plan["workspace"]) / "preambles"
+    new_entries = []
+    expanded_parents = 0
+    expanded_children = 0
+
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("file"), str):
+            new_entries.append(entry)
+            continue
+        file_abs = Path(
+            os.path.normpath(os.path.join(entry.get("directory", ""), entry["file"]))
+        )
+        if file_abs.parent != sched_dir or not SCHED_UNITY_RE.match(file_abs.name):
+            new_entries.append(entry)
+            continue
+        if not file_abs.is_file():
+            new_entries.append(entry)
+            continue
+
+        preamble_lines = []
+        included_c = []
+        seen_c = set()
+        for line in file_abs.read_text(encoding="utf-8", errors="replace").splitlines():
+            match = INCLUDE_C_RE.match(line)
+            if match:
+                name = match.group(1)
+                if name not in seen_c:
+                    seen_c.add(name)
+                    included_c.append(name)
+            elif not included_c:
+                preamble_lines.append(line)
+
+        if not included_c:
+            new_entries.append(entry)
+            continue
+
+        stem = file_abs.stem
+        cmd_path = sched_dir / f".{stem}.o.cmd"
+        if cmd_path.is_file():
+            cmd_text = cmd_path.read_text(encoding="utf-8", errors="replace")
+            active = [
+                name for name in included_c
+                if (sched_dir / name).is_file()
+                and re.search(
+                    rf"(?:^|[^A-Za-z0-9_.-])kernel/sched/{re.escape(name)}(?:[^A-Za-z0-9_.-]|$)",
+                    cmd_text,
+                )
+            ]
+        else:
+            active = [name for name in included_c if (sched_dir / name).is_file()]
+
+        if not active:
+            new_entries.append(entry)
+            continue
+
+        preambles_dir.mkdir(parents=True, exist_ok=True)
+        preamble_path = preambles_dir / f"{stem}.h"
+        atomic_write(preamble_path, ("\n".join(preamble_lines) + "\n").encode("utf-8"))
+
+        parent_rel = f"kernel/sched/{file_abs.name}"
+        parent_abs = str(file_abs)
+        parent_obj = f"kernel/sched/{stem}.o"
+        parent_dep = f"kernel/sched/.{stem}.o.d"
+
+        expanded_parents += 1
+        for child_name in active:
+            child_abs = str(sched_dir / child_name)
+            if child_abs in existing_files:
+                continue
+            child_stem = Path(child_name).stem
+            child_rel = f"kernel/sched/{child_name}"
+            child_obj = f"kernel/sched/{child_stem}.o"
+            child_dep = f"kernel/sched/.{child_stem}.o.d"
+
+            child_entry = dict(entry)
+            child_entry["file"] = child_abs
+            if isinstance(child_entry.get("output"), str):
+                child_entry["output"] = child_entry["output"].replace(
+                    parent_obj, child_obj
+                )
+            if isinstance(child_entry.get("arguments"), list):
+                child_entry["arguments"] = _rewrite_unity_tokens(
+                    child_entry["arguments"],
+                    parent_rel, child_rel, parent_abs, child_abs,
+                    parent_obj, child_obj, parent_dep, child_dep, preamble_path,
+                )
+            if isinstance(child_entry.get("command"), str):
+                tokens = shlex.split(child_entry["command"])
+                child_entry["command"] = shlex.join(
+                    _rewrite_unity_tokens(
+                        tokens,
+                        parent_rel, child_rel, parent_abs, child_abs,
+                        parent_obj, child_obj, parent_dep, child_dep, preamble_path,
+                    )
+                )
+            new_entries.append(child_entry)
+            existing_files.add(child_abs)
+            expanded_children += 1
+
+    if not expanded_parents:
+        return
+
+    contents = (json.dumps(new_entries, indent=2) + "\n").encode("utf-8")
+    atomic_write(db_path, contents)
+    print(
+        f"note: expanded {expanded_parents} kernel/sched unity build(s) into "
+        f"{expanded_children} entries (preambles in {preambles_dir})"
+    )
+
+
 def describe(plan):
     print(f"Layout:                               {plan['layout']}")
     print(f"Linux lower (unchanged through mount): {plan['kernel']}")
@@ -771,6 +936,7 @@ def setup(plan, dry_run=False, refresh=False, *, resume=False):
                 mount_view(plan)
             if not resume:
                 run(editor_command(plan, dry_run=False))
+                expand_sched_unity_builds(plan)
                 if plan.get("clangd_config"):
                     atomic_write(
                         Path(plan["merged"]) / ".clangd",
